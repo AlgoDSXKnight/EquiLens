@@ -14,7 +14,7 @@ React / Flutter
                    └── Research Service → ML Service :8000
 ```
 
-The old `backend/` directory is retained as the original/reference implementation. The active Experiment 9 architecture is `research-service/` + `portfolio-service/`.
+The old `backend/` directory is retained as the original/reference implementation. The active Architecture is `research-service/` + `portfolio-service/`.
 
 ## Local stack with Docker
 

@@ -1198,10 +1198,7 @@ function AuthenticatedApp() {
                 ? 'nav-active'
                 : ''
             }
-            onClick={() =>
-              selected &&
-              setView('research')
-            }
+            onClick={() => setView('research')}
           >
             Research
           </button>
@@ -3155,13 +3152,25 @@ function Research({
 
 
   if (!company) {
-
     return (
-      <div className="empty">
-        No company selected.
+      <div className="research-empty-page">
+        <div className="research-topbar">
+          <button type="button" className="back-button" onClick={onBack}>
+            ← Back to Companies
+          </button>
+          <span className="eyebrow">EQUITY RESEARCH</span>
+        </div>
+        <section className="research-panel research-empty-state">
+          <div className="research-empty-icon" aria-hidden="true">⌕</div>
+          <p className="eyebrow">RESEARCH WORKSPACE</p>
+          <h1>Nothing to research yet</h1>
+          <p>Choose a company from your dashboard to open its fundamentals, valuation, financial history and research signals.</p>
+          <button type="button" className="dcf-calculate-button" onClick={onBack}>
+            Browse companies <span aria-hidden="true">→</span>
+          </button>
+        </section>
       </div>
     );
-
   }
 
 
@@ -3372,27 +3381,27 @@ function Research({
 
         <ResearchMetric
           label="P/E Ratio"
-          value={company.peRatio}
+          value={company.peRatio == null ? '-' : formatNumber(company.peRatio)}
         />
 
         <ResearchMetric
           label="ROE"
-          value={displayedFundamentals.roe == null ? '-' : `${displayedFundamentals.roe}%`}
+          value={displayedFundamentals.roe == null ? '-' : `${formatNumber(displayedFundamentals.roe)}%`}
         />
 
         <ResearchMetric
           label="Revenue Growth"
-          value={displayedFundamentals.revenueGrowth == null ? '-' : `${displayedFundamentals.revenueGrowth}%`}
+          value={displayedFundamentals.revenueGrowth == null ? '-' : `${formatNumber(displayedFundamentals.revenueGrowth)}%`}
         />
 
         <ResearchMetric
           label="Profit Growth"
-          value={displayedFundamentals.profitGrowth == null ? '-' : `${displayedFundamentals.profitGrowth}%`}
+          value={displayedFundamentals.profitGrowth == null ? '-' : `${formatNumber(displayedFundamentals.profitGrowth)}%`}
         />
 
         <ResearchMetric
           label="Debt / Equity"
-          value={displayedFundamentals.debtToEquity ?? '-'}
+          value={displayedFundamentals.debtToEquity == null ? '-' : formatNumber(displayedFundamentals.debtToEquity)}
         />
 
       </section>
@@ -3428,27 +3437,27 @@ function Research({
 
             <Fundamental
               label="Revenue Growth"
-              value={displayedFundamentals.revenueGrowth == null ? '-' : `${displayedFundamentals.revenueGrowth}%`}
+              value={displayedFundamentals.revenueGrowth == null ? '-' : `${formatNumber(displayedFundamentals.revenueGrowth)}%`}
             />
 
             <Fundamental
               label="Profit Growth"
-              value={displayedFundamentals.profitGrowth == null ? '-' : `${displayedFundamentals.profitGrowth}%`}
+              value={displayedFundamentals.profitGrowth == null ? '-' : `${formatNumber(displayedFundamentals.profitGrowth)}%`}
             />
 
             <Fundamental
               label="Return on Equity"
-              value={displayedFundamentals.roe == null ? '-' : `${displayedFundamentals.roe}%`}
+              value={displayedFundamentals.roe == null ? '-' : `${formatNumber(displayedFundamentals.roe)}%`}
             />
 
             <Fundamental
               label="Debt / Equity"
-              value={displayedFundamentals.debtToEquity ?? '-'}
+              value={displayedFundamentals.debtToEquity == null ? '-' : formatNumber(displayedFundamentals.debtToEquity)}
             />
 
             <Fundamental
               label="Price / Earnings"
-              value={company.peRatio}
+              value={company.peRatio == null ? '-' : formatNumber(company.peRatio)}
             />
 
           </div>
@@ -3502,7 +3511,7 @@ function Research({
               </small>
 
               <strong>
-                {company.peRatio}×
+                {formatNumber(company.peRatio)}×
               </strong>
 
             </div>
@@ -3515,7 +3524,7 @@ function Research({
               </small>
 
               <strong>
-                ₹{eps.toFixed(2)}
+                ₹{formatNumber(eps)}
               </strong>
 
             </div>
@@ -3582,7 +3591,7 @@ function Research({
                   ? '+'
                   : ''}
 
-                {upside.toFixed(1)}%
+                {formatNumber(upside)}%
 
               </strong>
 
@@ -3637,6 +3646,49 @@ function Research({
             </Suspense>
 
           </div>
+
+        </section>
+
+
+        {/* =================================================
+            EPS + FCF
+        ================================================= */}
+
+        <section className="research-panel chart-panel eps-cash-flow-panel">
+
+          <div className="panel-title">
+
+            <div>
+
+              <p className="eyebrow">
+                PER-SHARE & CASH FLOW
+              </p>
+
+              <h2>
+                EPS & Free Cash Flow
+              </h2>
+
+            </div>
+
+          </div>
+
+
+          {financials.length === 0 ? (
+
+            <div className="empty">
+              No historical financial data available.
+            </div>
+
+          ) : (
+
+            <div className="chart">
+              <Suspense fallback={<div className="empty">Loading chart…</div>}>
+                <ResearchCharts variant="eps-cash-flow" data={historyChartData} />
+              </Suspense>
+
+            </div>
+
+          )}
 
         </section>
 
@@ -3742,7 +3794,7 @@ function Research({
                           </td>
 
                           <td>
-                            ₹{item.eps}
+                            ₹{formatNumber(item.eps)}
                           </td>
 
                           <td>
@@ -3770,101 +3822,47 @@ function Research({
 
 
         {/* =================================================
-            EPS + FCF
-        ================================================= */}
-
-        <section className="research-panel chart-panel">
-
-          <div className="panel-title">
-
-            <div>
-
-              <p className="eyebrow">
-                PER-SHARE & CASH FLOW
-              </p>
-
-              <h2>
-                EPS & Free Cash Flow
-              </h2>
-
-            </div>
-
-          </div>
-
-
-          {financials.length === 0 ? (
-
-            <div className="empty">
-              No historical financial data available.
-            </div>
-
-          ) : (
-
-            <div className="chart">
-              <Suspense fallback={<div className="empty">Loading chart…</div>}>
-                <ResearchCharts variant="eps-cash-flow" data={historyChartData} />
-              </Suspense>
-
-            </div>
-
-          )}
-
-        </section>
-
-
-        {/* =================================================
             DCF VALUATION
         ================================================= */}
 
         <section className="research-panel dcf-panel">
 
-          <div className="panel-title">
-
+          <div className="dcf-heading">
             <div>
-
-              <p className="eyebrow">
-                INTRINSIC VALUATION
-              </p>
-
-              <h2>
-                Discounted Cash Flow
-              </h2>
-
+              <p className="eyebrow">INTRINSIC VALUATION</p>
+              <h2>Discounted Cash Flow</h2>
+              <p className="dcf-subtitle">Shape the assumptions, then run the model to estimate enterprise value.</p>
             </div>
-
+            <span className="dcf-model-badge">DCF MODEL <span aria-hidden="true">↗</span></span>
           </div>
-
 
           <div className="dcf-source">
-
-            <span>
-              BASE FCF
-            </span>
-
-            <strong>
-              {latestFinancial
-                ? `FY${latestFinancial.fiscalYear}`
-                : 'Manual'}
-            </strong>
-
-            <span>
-              {latestFinancial
-                ? formatNumber(
-                  latestFinancial.freeCashFlow
-                )
-                : 'No historical FCF'}
-            </span>
-
+            <div className="dcf-source-copy">
+              <span className="dcf-source-label">BASE FREE CASH FLOW</span>
+              <strong>{latestFinancial ? `FY${latestFinancial.fiscalYear}` : 'Manual input'}</strong>
+              <small>{latestFinancial ? 'Latest available historical period' : 'No historical FCF available for this company'}</small>
+            </div>
+            <div className="dcf-source-value">
+              <small>STARTING CASH FLOW</small>
+              <strong>{latestFinancial ? formatNumber(latestFinancial.freeCashFlow) : '—'}</strong>
+            </div>
           </div>
 
+          <div className="dcf-assumptions-heading">
+            <div>
+              <h3>Model assumptions</h3>
+              <p>Adjust the inputs below. Results update only after you run the Research Service calculation.</p>
+            </div>
+            <span>5 INPUTS</span>
+          </div>
 
           <div className="dcf-grid">
 
-            <div>
-
+            <div className="dcf-field dcf-field-primary">
               <label>
                 Starting FCF
               </label>
+              <span className="dcf-field-hint">Currency units</span>
 
               <input
                 type="number"
@@ -3883,11 +3881,9 @@ function Research({
             </div>
 
 
-            <div>
-
-              <label>
-                Growth Rate %
-              </label>
+            <div className="dcf-field">
+              <label>Growth rate</label>
+              <span className="dcf-field-hint">Annual FCF growth · %</span>
 
               <input
                 type="number"
@@ -3906,11 +3902,9 @@ function Research({
             </div>
 
 
-            <div>
-
-              <label>
-                Discount Rate %
-              </label>
+            <div className="dcf-field">
+              <label>Discount rate</label>
+              <span className="dcf-field-hint">Required return · %</span>
 
               <input
                 type="number"
@@ -3929,11 +3923,9 @@ function Research({
             </div>
 
 
-            <div>
-
-              <label>
-                Terminal Growth %
-              </label>
+            <div className="dcf-field">
+              <label>Terminal growth</label>
+              <span className="dcf-field-hint">Long-run growth · %</span>
 
               <input
                 type="number"
@@ -3952,11 +3944,9 @@ function Research({
             </div>
 
 
-            <div>
-
-              <label>
-                Forecast Years
-              </label>
+            <div className="dcf-field">
+              <label>Forecast period</label>
+              <span className="dcf-field-hint">Projection horizon · years</span>
 
               <input
                 type="number"
@@ -3978,7 +3968,7 @@ function Research({
           </div>
 
 
-          <button type="button" className="refresh-button" onClick={calculateServerDcf} disabled={dcfLoading}>
+          <button type="button" className="dcf-calculate-button" onClick={calculateServerDcf} disabled={dcfLoading}>
             {dcfLoading ? 'Calculating…' : 'Calculate with Research Service'}
           </button>
           {dcfError && <div className="error">{dcfError}</div>}
@@ -4072,7 +4062,7 @@ function Research({
             DCF SENSITIVITY
         ================================================= */}
 
-        <section className="research-panel chart-panel">
+        <section className="research-panel chart-panel dcf-sensitivity-panel">
 
           <div className="panel-title">
 
@@ -4349,7 +4339,7 @@ function formatNumber(value) {
   }
 
 
-  return Number(value).toLocaleString();
+  return Number(value).toLocaleString(undefined, { maximumFractionDigits: 4 });
 }
 
 

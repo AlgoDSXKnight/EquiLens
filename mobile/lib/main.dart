@@ -1,770 +1,875 @@
+import 'dart:async';
 import 'dart:convert';
 
-import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart' as firebase;
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:provider/provider.dart';
 
-const researchUrl = String.fromEnvironment('RESEARCH_API_URL',
-    defaultValue: 'http://localhost:8080/api');
-const portfolioUrl = String.fromEnvironment('PORTFOLIO_API_URL',
-    defaultValue: 'http://localhost:8081/api');
+const researchApiUrl = String.fromEnvironment(
+  'RESEARCH_API_URL',
+  defaultValue: 'http://localhost:8080/api',
+);
+
+const portfolioApiUrl = String.fromEnvironment(
+  'PORTFOLIO_API_URL',
+  defaultValue: 'http://localhost:8081/api',
+);
+
+const tokenStorageKey = 'equilens_token';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+
   var firebaseReady = false;
+
   try {
-    await Firebase.initializeApp();
-    await firebase.FirebaseAuth.instance.signInAnonymously();
+    if (Firebase.apps.isEmpty) {
+      await Firebase.initializeApp();
+    }
     firebaseReady = true;
   } catch (_) {
-    // Firebase is optional until the platform-specific Firebase config is added.
+    // Firebase is optional for REST-based development.
   }
-  runApp(ChangeNotifierProvider(
-    create: (_) => EquiLensState(firebaseReady: firebaseReady)
-      ..restoreSession()
-      ..restorePreferences(),
-    child: const EquiLensApp(),
-  ));
+
+  final state = EquiLensState(firebaseReady: firebaseReady);
+  await state.restoreSession();
+
+  runApp(
+    ChangeNotifierProvider.value(
+      value: state,
+      child: const EquiLensApp(),
+    ),
+  );
 }
 
-class ApiClient {
-  ApiClient(this.baseUrl, {this.onUnauthorized, TokenStore? tokenStore})
-      : _storage = tokenStore ?? SecureTokenStore();
-  final String baseUrl;
-  final Future<void> Function()? onUnauthorized;
-  final TokenStore _storage;
+// -----------------------------------------------------------------------------
+// SECURE TOKEN STORAGE
+// -----------------------------------------------------------------------------
 
-  Future<http.Response> request(String path,
-      {String method = 'GET', Object? body, bool auth = true}) async {
-    final token = await _storage.read('equilens_token');
-    final headers = <String, String>{'Content-Type': 'application/json'};
-    if (auth && token != null) headers['Authorization'] = 'Bearer $token';
-    final uri = Uri.parse('$baseUrl$path');
-    final pending = switch (method) {
-      'POST' => http.post(uri,
-          headers: headers, body: body == null ? null : jsonEncode(body)),
-      'DELETE' => http.delete(uri, headers: headers),
-      _ => http.get(uri, headers: headers),
-    };
-    final response = await pending.timeout(const Duration(seconds: 15));
-    if (response.statusCode == 401) {
-      await _storage.delete('equilens_token');
-      await onUnauthorized?.call();
-      throw const UnauthorizedException('Session expired. Sign in again.');
-    }
-    if (response.statusCode >= 400) {
-      Object? payload;
-      try {
-        payload = jsonDecode(response.body);
-      } catch (_) {
-        payload = null;
-      }
-      final message = payload is Map
-          ? payload['error']?.toString() ?? payload['message']?.toString()
-          : null;
-      throw HttpException(message ?? 'Request failed (${response.statusCode})');
-    }
-    return response;
-  }
+abstract class TokenStore {
+  Future<String?> read();
+  Future<void> write(String value);
+  Future<void> delete();
 }
 
-class HttpException implements Exception {
-  const HttpException(this.message);
+class SecureTokenStore implements TokenStore {
+  SecureTokenStore({FlutterSecureStorage? storage})
+      : _storage = storage ?? const FlutterSecureStorage();
+
+  final FlutterSecureStorage _storage;
+
+  @override
+  Future<String?> read() => _storage.read(key: tokenStorageKey);
+
+  @override
+  Future<void> write(String value) =>
+      _storage.write(key: tokenStorageKey, value: value);
+
+  @override
+  Future<void> delete() => _storage.delete(key: tokenStorageKey);
+}
+
+// -----------------------------------------------------------------------------
+// API CLIENT
+// -----------------------------------------------------------------------------
+
+class ApiException implements Exception {
+  const ApiException(this.message, {this.statusCode});
+
   final String message;
+  final int? statusCode;
+
   @override
   String toString() => message;
 }
 
-class UnauthorizedException extends HttpException {
-  const UnauthorizedException(super.message);
-}
+class UnauthorizedException implements Exception {
+  const UnauthorizedException([this.message = 'Unauthorized']);
 
-abstract interface class TokenStore {
-  Future<String?> read(String key);
-  Future<void> write(String key, String value);
-  Future<void> delete(String key);
-}
-
-class SecureTokenStore implements TokenStore {
-  final _storage = const FlutterSecureStorage();
+  final String message;
 
   @override
-  Future<String?> read(String key) => _storage.read(key: key);
-
-  @override
-  Future<void> write(String key, String value) =>
-      _storage.write(key: key, value: value);
-
-  @override
-  Future<void> delete(String key) => _storage.delete(key: key);
+  String toString() => message;
 }
 
-class FirebasePreferences {
-  FirebasePreferences(this.enabled);
-  final bool enabled;
+class ApiClient {
+  ApiClient(
+    this.baseUrl, {
+    TokenStore? tokenStore,
+    http.Client? client,
+  })  : tokenStore = tokenStore ?? SecureTokenStore(),
+        _client = client ?? http.Client();
 
-  Future<String?> loadLastSection() async {
-    if (!enabled) return null;
-    final uid = firebase.FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return null;
-    try {
-      final snapshot =
-          await FirebaseFirestore.instance.collection('users').doc(uid).get();
-      final data = snapshot.data();
-      final preferences = data?['preferences'];
-      return preferences is Map ? preferences['lastSection'] as String? : null;
-    } catch (_) {
-      return null;
+  final String baseUrl;
+  final TokenStore tokenStore;
+  final http.Client _client;
+
+  Future<http.Response> request(
+    String path, {
+    String method = 'GET',
+    Object? body,
+    bool auth = true,
+  }) async {
+    final base = baseUrl.endsWith('/')
+        ? baseUrl.substring(0, baseUrl.length - 1)
+        : baseUrl;
+    final route = path.startsWith('/') ? path : '/$path';
+    final uri = Uri.parse('$base$route');
+
+    final headers = <String, String>{
+      'Accept': 'application/json',
+    };
+
+    if (body != null) {
+      headers['Content-Type'] = 'application/json';
     }
-  }
 
-  Future<void> saveLastSection(String section) async {
-    if (!enabled) return;
-    final uid = firebase.FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) return;
+    if (auth) {
+      final token = await tokenStore.read();
+      if (token != null && token.isNotEmpty) {
+        headers['Authorization'] = 'Bearer $token';
+      }
+    }
+
+    final encoded = body == null ? null : jsonEncode(body);
+
+    late http.Response response;
+
     try {
-      await FirebaseFirestore.instance.collection('users').doc(uid).set(
-        {
-          'preferences': {'lastSection': section}
-        },
-        SetOptions(merge: true),
+      switch (method.toUpperCase()) {
+        case 'POST':
+          response = await _client
+              .post(uri, headers: headers, body: encoded)
+              .timeout(const Duration(seconds: 15));
+          break;
+        case 'PUT':
+          response = await _client
+              .put(uri, headers: headers, body: encoded)
+              .timeout(const Duration(seconds: 15));
+          break;
+        case 'PATCH':
+          response = await _client
+              .patch(uri, headers: headers, body: encoded)
+              .timeout(const Duration(seconds: 15));
+          break;
+        case 'DELETE':
+          response = await _client
+              .delete(uri, headers: headers, body: encoded)
+              .timeout(const Duration(seconds: 15));
+          break;
+        default:
+          response = await _client
+              .get(uri, headers: headers)
+              .timeout(const Duration(seconds: 15));
+      }
+    } on TimeoutException {
+      throw const ApiException(
+        'The server took too long to respond. Check that the backend is running.',
       );
-    } catch (_) {
-      // Preferences are optional; they must not interrupt backend features.
+    } on http.ClientException {
+      rethrow;
     }
+
+    if (response.statusCode == 401 || response.statusCode == 403) {
+      throw const UnauthorizedException('Your session is no longer valid.');
+    }
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        _responseMessage(response, 'Request failed'),
+        statusCode: response.statusCode,
+      );
+    }
+
+    return response;
   }
 }
 
-class AuthState extends ChangeNotifier {
-  bool busy = false;
-  String? error;
-  String? email;
-
-  bool get signedIn => email != null;
-
-  void clear() {
-    email = null;
-    error = null;
-    notifyListeners();
+String _responseMessage(http.Response response, String fallback) {
+  try {
+    final decoded = jsonDecode(response.body);
+    if (decoded is Map<String, dynamic>) {
+      final message =
+          decoded['message'] ?? decoded['error'] ?? decoded['detail'];
+      if (message != null && message.toString().trim().isNotEmpty) {
+        return message.toString();
+      }
+    }
+  } catch (_) {
+    // The server may return plain text or an empty body.
   }
+
+  return '$fallback (${response.statusCode})';
 }
 
-class CompanyState extends ChangeNotifier {
-  List<Map<String, dynamic>> companies = [];
-
-  void replace(List<Map<String, dynamic>> value) {
-    companies = value;
-    notifyListeners();
-  }
-}
-
-class WatchlistState extends ChangeNotifier {
-  List<Map<String, dynamic>> watchlist = [];
-
-  void replace(List<Map<String, dynamic>> value) {
-    watchlist = value;
-    notifyListeners();
-  }
-}
-
-class PortfolioState extends ChangeNotifier {
-  Map<String, dynamic>? portfolio;
-  List<Map<String, dynamic>> transactions = [];
-
-  void replace({
-    required Map<String, dynamic> summary,
-    required List<Map<String, dynamic>> history,
-  }) {
-    portfolio = summary;
-    transactions = history;
-    notifyListeners();
-  }
-
-  void clear() {
-    portfolio = null;
-    transactions = [];
-    notifyListeners();
-  }
-}
+// -----------------------------------------------------------------------------
+// APPLICATION STATE
+// -----------------------------------------------------------------------------
 
 class EquiLensState extends ChangeNotifier {
   EquiLensState({
     required this.firebaseReady,
     TokenStore? tokenStore,
+    ApiClient? researchApi,
     ApiClient? portfolioApi,
-  })  : _storage = tokenStore ?? SecureTokenStore(),
-        research = ApiClient(researchUrl),
-        preferences = FirebasePreferences(firebaseReady) {
-    this.portfolioApi = portfolioApi ??
-        ApiClient(
-          portfolioUrl,
-          onUnauthorized: _clearSession,
-          tokenStore: _storage,
-        );
-  }
-  final AuthState auth = AuthState();
-  final CompanyState companyState = CompanyState();
-  final WatchlistState watchlistState = WatchlistState();
-  final PortfolioState portfolioState = PortfolioState();
+  })  : tokenStore = tokenStore ?? SecureTokenStore(),
+        researchApi = researchApi ??
+            ApiClient(
+              researchApiUrl,
+              tokenStore: tokenStore,
+            ),
+        portfolioApi = portfolioApi ??
+            ApiClient(
+              portfolioApiUrl,
+              tokenStore: tokenStore,
+            );
+
   final bool firebaseReady;
-  final ApiClient research;
-  late final ApiClient portfolioApi;
-  final FirebasePreferences preferences;
-  final TokenStore _storage;
-  bool get busy => auth.busy;
-  set busy(bool value) => auth.busy = value;
-  String? get error => auth.error;
-  set error(String? value) => auth.error = value;
-  String? get email => auth.email;
-  set email(String? value) => auth.email = value;
-  int tab = 0;
-  List<Map<String, dynamic>> get companies => companyState.companies;
-  List<Map<String, dynamic>> get watchlist => watchlistState.watchlist;
-  Map<String, dynamic>? get portfolio => portfolioState.portfolio;
-  List<Map<String, dynamic>> get transactions => portfolioState.transactions;
+  final TokenStore tokenStore;
+  final ApiClient researchApi;
+  final ApiClient portfolioApi;
 
-  bool get signedIn => auth.signedIn;
+  bool signedIn = false;
+  bool isAuthenticating = false;
 
-  Future<void> _clearSession() async {
-    auth.clear();
-    portfolioState.clear();
-    watchlistState.replace([]);
-    notifyListeners();
+  String? email;
+  String? role;
+  String? error;
+
+  List<Map<String, dynamic>> companies = [];
+
+  Future<void> login(String email, String password) async {
+    await _authenticate(
+      '/auth/login',
+      {
+        'email': email.trim(),
+        'password': password,
+      },
+    );
   }
 
-  Future<void> restorePreferences() async {
-    final section = await preferences.loadLastSection();
-    const sections = ['Research', 'Watchlist', 'Portfolio'];
-    final restoredTab = sections.indexOf(section ?? '');
-    if (restoredTab >= 0) {
-      tab = restoredTab;
+  Future<void> register(String email, String password) async {
+    await _authenticate(
+      '/auth/register',
+      {
+        'email': email.trim(),
+        'password': password,
+      },
+    );
+  }
+
+  Future<void> _authenticate(
+    String path,
+    Map<String, dynamic> body,
+  ) async {
+    if (isAuthenticating) return;
+
+    isAuthenticating = true;
+    error = null;
+    notifyListeners();
+
+    try {
+      final uri = Uri.parse('$portfolioApiUrl$path');
+
+      late http.Response response;
+
+      try {
+        response = await http
+            .post(
+              uri,
+              headers: const {
+                'Accept': 'application/json',
+                'Content-Type': 'application/json',
+              },
+              body: jsonEncode(body),
+            )
+            .timeout(const Duration(seconds: 15));
+      } on TimeoutException {
+        throw const ApiException(
+          'Connection timed out. Check that the portfolio service is running.',
+        );
+      } on http.ClientException {
+        throw const ApiException(
+          'Could not connect to the portfolio service. '
+          'Check the API URL and Android emulator connection.',
+        );
+      }
+
+      Map<String, dynamic> data = {};
+
+      try {
+        final decoded = jsonDecode(response.body);
+        if (decoded is Map<String, dynamic>) {
+          data = decoded;
+        }
+      } catch (_) {
+        // Non-JSON error responses are handled below.
+      }
+
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        final message = data['message'] ??
+            data['error'] ??
+            (response.statusCode == 401
+                ? 'Invalid email or password.'
+                : 'Authentication failed (${response.statusCode}).');
+
+        throw ApiException(
+          message.toString(),
+          statusCode: response.statusCode,
+        );
+      }
+
+      final token = data['token']?.toString();
+
+      if (token == null || token.isEmpty) {
+        throw const ApiException(
+          'The server did not return an authentication token.',
+        );
+      }
+
+      await tokenStore.write(token);
+
+      signedIn = true;
+      this.email = data['email']?.toString() ?? body['email']?.toString();
+      role = data['role']?.toString();
+      error = null;
+    } on ApiException catch (e) {
+      error = e.message;
+      rethrow;
+    } catch (e) {
+      error = 'Something went wrong: $e';
+      rethrow;
+    } finally {
+      isAuthenticating = false;
       notifyListeners();
     }
-  }
-
-  String companyLabel(dynamic companyId) {
-    final matches = companies.where((company) => company['id'] == companyId);
-    return matches.isEmpty
-        ? 'Company #$companyId'
-        : matches.first['symbol'] as String;
   }
 
   Future<void> restoreSession() async {
-    final token = await _storage.read('equilens_token');
-    if (token == null) return;
-    dynamic me;
-    try {
-      me = jsonDecode((await portfolioApi.request('/auth/me')).body);
-    } catch (exception) {
-      if (exception is UnauthorizedException) {
-        await _storage.delete('equilens_token');
-        auth.clear();
-      } else {
-        error =
-            'Unable to verify the saved session. The token was kept; try again when the service is reachable.';
-      }
-      notifyListeners();
+    final saved = await tokenStore.read();
+
+    if (saved == null || saved.isEmpty) {
+      signedIn = false;
+      await loadPublicResearch();
       return;
     }
-    email = me['email'] as String?;
-    notifyListeners();
+
     try {
-      await refresh();
-    } catch (exception) {
-      error = exception.toString();
+      final response = await portfolioApi.request('/auth/me');
+      final decoded = jsonDecode(response.body);
+
+      if (decoded is Map<String, dynamic>) {
+        email = decoded['email']?.toString();
+        role = decoded['role']?.toString();
+      }
+
+      signedIn = true;
+      error = null;
+    } on UnauthorizedException {
+      await tokenStore.delete();
+      signedIn = false;
+      email = null;
+      role = null;
+      error = null;
+    } catch (_) {
+      signedIn = false;
+      error = 'Unable to verify your saved session. '
+          'Check your connection and sign in again if needed.';
     }
+
     notifyListeners();
+    await loadPublicResearch(preserveError: error != null);
   }
 
-  Future<void> authenticate(String address, String password,
-      {bool register = false}) async {
-    busy = true;
-    error = null;
-    notifyListeners();
+  Future<void> loadPublicResearch({bool preserveError = false}) async {
     try {
-      final endpoint = register ? '/auth/register' : '/auth/login';
-      final response = await portfolioApi.request(endpoint,
-          method: 'POST',
-          auth: false,
-          body: {'email': address.trim(), 'password': password});
-      final result = jsonDecode(response.body) as Map<String, dynamic>;
-      await _storage.write('equilens_token', result['token'] as String);
-      email = result['email'] as String;
-      notifyListeners();
-      try {
-        await refresh();
-      } catch (exception) {
-        error = exception.toString();
+      final response = await researchApi.request(
+        '/companies',
+        auth: false,
+      );
+
+      final decoded = jsonDecode(response.body);
+
+      final rows = decoded is List
+          ? decoded
+          : decoded is Map<String, dynamic>
+              ? (decoded['content'] ?? decoded['companies'] ?? [])
+              : [];
+
+      if (rows is List) {
+        companies = rows
+            .whereType<Map>()
+            .map((row) => Map<String, dynamic>.from(row))
+            .toList();
       }
-    } catch (exception) {
-      await _storage.delete('equilens_token');
-      email = null;
-      error = exception.toString();
-    } finally {
-      busy = false;
-      notifyListeners();
+
+      if (!preserveError) {
+        error = null;
+      }
+    } catch (_) {
+      if (!preserveError) {
+        error = 'Research service is unavailable. Check that it is running.';
+      }
     }
+
+    notifyListeners();
   }
 
   Future<void> signOut() async {
-    await _storage.delete('equilens_token');
-    auth.clear();
-    portfolioState.clear();
-    watchlistState.replace([]);
+    await tokenStore.delete();
+
+    signedIn = false;
+    email = null;
+    role = null;
+    error = null;
+
     notifyListeners();
-  }
-
-  Future<void> refresh() async {
-    final results = await Future.wait([
-      research.request('/companies', auth: false),
-      portfolioApi.request('/watchlist'),
-      portfolioApi.request('/portfolio/summary'),
-      portfolioApi.request('/portfolio/transactions'),
-    ]);
-    companyState.replace(
-        (jsonDecode(results[0].body) as List).cast<Map<String, dynamic>>());
-    watchlistState.replace(
-        (jsonDecode(results[1].body) as List).cast<Map<String, dynamic>>());
-    portfolioState.replace(
-      summary: jsonDecode(results[2].body) as Map<String, dynamic>,
-      history:
-          (jsonDecode(results[3].body) as List).cast<Map<String, dynamic>>(),
-    );
-    notifyListeners();
-  }
-
-  Future<void> toggleWatchlist(int companyId) async {
-    final exists = watchlist.any((item) => item['companyId'] == companyId);
-    await portfolioApi.request('/watchlist/$companyId',
-        method: exists ? 'DELETE' : 'POST');
-    await refresh();
-  }
-
-  Future<void> createTransaction(
-      {required int companyId,
-      required String type,
-      required double quantity,
-      required double price}) async {
-    await portfolioApi.request('/portfolio/transactions',
-        method: 'POST',
-        body: {
-          'companyId': companyId,
-          'type': type,
-          'quantity': quantity,
-          'price': price
-        });
-    await refresh();
-  }
-
-  Future<void> selectTab(int value) async {
-    tab = value;
-    notifyListeners();
-    await preferences
-        .saveLastSection(['Research', 'Watchlist', 'Portfolio'][value]);
-  }
-
-  @override
-  void dispose() {
-    auth.dispose();
-    companyState.dispose();
-    watchlistState.dispose();
-    portfolioState.dispose();
-    super.dispose();
   }
 }
+
+// -----------------------------------------------------------------------------
+// APPLICATION
+// -----------------------------------------------------------------------------
 
 class EquiLensApp extends StatelessWidget {
   const EquiLensApp({super.key});
-  @override
-  Widget build(BuildContext context) => MaterialApp(
-        title: 'EquiLens',
-        theme: ThemeData(
-            colorSchemeSeed: const Color(0xff177b70), useMaterial3: true),
-        home: Consumer<EquiLensState>(
-            builder: (context, state, _) =>
-                state.signedIn ? const HomeScreen() : const AuthScreen()),
-      );
-}
 
-class AuthScreen extends StatefulWidget {
-  const AuthScreen({super.key});
   @override
-  State<AuthScreen> createState() => _AuthScreenState();
-}
-
-class _AuthScreenState extends State<AuthScreen> {
-  final email = TextEditingController();
-  final password = TextEditingController();
-  bool register = false;
-  @override
-  void dispose() {
-    email.dispose();
-    password.dispose();
-    super.dispose();
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'EquiLens',
+      debugShowCheckedModeBanner: false,
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(
+          seedColor: const Color(0xFF126B68),
+        ),
+        useMaterial3: true,
+        inputDecorationTheme: const InputDecorationTheme(
+          border: OutlineInputBorder(),
+        ),
+      ),
+      home: const HomeScreen(),
+    );
   }
-
-  @override
-  Widget build(BuildContext context) => Scaffold(
-      body: Center(
-          child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
-              child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Consumer<EquiLensState>(
-                      builder: (context, state, _) =>
-                          Column(mainAxisSize: MainAxisSize.min, children: [
-                            const Text('EquiLens',
-                                style: TextStyle(
-                                    fontSize: 32, fontWeight: FontWeight.bold)),
-                            const SizedBox(height: 24),
-                            TextField(
-                                controller: email,
-                                keyboardType: TextInputType.emailAddress,
-                                decoration:
-                                    const InputDecoration(labelText: 'Email')),
-                            TextField(
-                                controller: password,
-                                obscureText: true,
-                                decoration: const InputDecoration(
-                                    labelText: 'Password')),
-                            if (state.error != null)
-                              Text(state.error!,
-                                  style: const TextStyle(color: Colors.red)),
-                            const SizedBox(height: 12),
-                            FilledButton(
-                                onPressed: state.busy
-                                    ? null
-                                    : () => state.authenticate(
-                                        email.text, password.text,
-                                        register: register),
-                                child: Text(state.busy
-                                    ? 'Please wait…'
-                                    : register
-                                        ? 'Create account'
-                                        : 'Sign in')),
-                            TextButton(
-                                onPressed: () =>
-                                    setState(() => register = !register),
-                                child: Text(register
-                                    ? 'Already registered? Sign in'
-                                    : 'Create an account'))
-                          ]))))));
 }
 
-class HomeScreen extends StatelessWidget {
+// -----------------------------------------------------------------------------
+// HOME SCREEN
+// -----------------------------------------------------------------------------
+
+class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
+
   @override
-  Widget build(BuildContext context) =>
-      Consumer<EquiLensState>(builder: (context, state, _) {
-        final pages = [
-          ResearchPage(state: state),
-          WatchlistPage(state: state),
-          PortfolioPage(state: state)
-        ];
-        return Scaffold(
-            appBar: AppBar(title: const Text('EquiLens'), actions: [
-              IconButton(
-                  onPressed: state.signOut, icon: const Icon(Icons.logout))
-            ]),
-            body: RefreshIndicator(
-                onRefresh: state.refresh, child: pages[state.tab]),
-            floatingActionButton: state.tab == 2
-                ? FloatingActionButton.extended(
-                    onPressed: () => showDialog(
-                        context: context,
-                        builder: (_) => TransactionDialog(state: state)),
-                    icon: const Icon(Icons.add),
-                    label: const Text('Transaction'))
-                : null,
-            bottomNavigationBar: NavigationBar(
-                selectedIndex: state.tab,
-                onDestinationSelected: state.selectTab,
-                destinations: const [
-                  NavigationDestination(
-                      icon: Icon(Icons.search), label: 'Research'),
-                  NavigationDestination(
-                      icon: Icon(Icons.star), label: 'Watchlist'),
-                  NavigationDestination(
-                      icon: Icon(Icons.account_balance_wallet),
-                      label: 'Portfolio')
-                ]));
-      });
+  State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class ResearchPage extends StatelessWidget {
-  const ResearchPage({required this.state, super.key});
-  final EquiLensState state;
-  @override
-  Widget build(BuildContext context) => ListView(
-      children: state.companies
-          .map((company) => ListTile(
-              title: Text('${company['symbol']} · ${company['name']}'),
-              subtitle: Text(
-                  '₹${company['currentPrice']} · P/E ${company['peRatio']} · ${company['dataClassification'] == 'SYNTHETIC_DEMO' ? 'Synthetic demo' : 'Source unverified'}'),
-              onTap: () async {
-                final id = company['id'] as int;
-                try {
-                  final details = Map<String, dynamic>.from(jsonDecode(
-                      (await state.research
-                              .request('/research/companies/$id', auth: false))
-                          .body) as Map);
-                  Map<String, dynamic>? signal;
-                  try {
-                    signal = Map<String, dynamic>.from(jsonDecode((await state
-                            .research
-                            .request('/research/companies/$id/signal',
-                                auth: false))
-                        .body) as Map);
-                  } catch (_) {
-                    // Company research remains available without a signal when
-                    // financial statements or the ML service are unavailable.
-                  }
-                  final relative = Map<String, dynamic>.from(jsonDecode(
-                      (await state.research.request('/valuation/relative',
-                              method: 'POST',
-                              auth: false,
-                              body: {'companyId': id}))
-                          .body) as Map);
-                  if (!context.mounted) return;
-                  final latest = details['latestFinancials'] as Map?;
-                  final history =
-                      (details['historicalFinancials'] as List? ?? [])
-                          .cast<Map<String, dynamic>>()
-                          .toList()
-                          .reversed;
-                  final metrics = details['metrics'] as Map? ?? {};
-                  final valuationMetrics = (relative['metrics'] as List? ?? [])
-                      .cast<Map<String, dynamic>>();
-                  final probability = signal?['model']?['probability'];
-                  showDialog(
-                      context: context,
-                      builder: (_) => AlertDialog(
-                              title: Text('${company['symbol']} research'),
-                              content: SizedBox(
-                                width: 420,
-                                child: SingleChildScrollView(
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Text(
-                                          'Latest FY ${latest?['fiscalYear'] ?? 'not reported'}'),
-                                      Text(
-                                          'Revenue growth: ${metrics['revenueGrowth'] ?? 'N/A'}%'),
-                                      Text(
-                                          'Net profit growth: ${metrics['profitGrowth'] ?? 'N/A'}%'),
-                                      Text(
-                                          'Operating margin: ${metrics['operatingMargin'] ?? 'N/A'}%'),
-                                      Text('ROE: ${metrics['roe'] ?? 'N/A'}%'),
-                                      const SizedBox(height: 12),
-                                      const Text('Latest financial statement',
-                                          style: TextStyle(
-                                              fontWeight: FontWeight.bold)),
-                                      if (latest == null)
-                                        const Text(
-                                            'No financial statements are stored for this company.')
-                                      else ...[
-                                        Text('Revenue: ₹${latest['revenue']}'),
-                                        Text(
-                                            'Operating profit: ₹${latest['operatingProfit']}'),
-                                        Text(
-                                            'Net profit: ₹${latest['netProfit']}'),
-                                        Text(
-                                            'EPS: ₹${latest['eps']} · FCF: ₹${latest['freeCashFlow']}'),
-                                      ],
-                                      const SizedBox(height: 12),
-                                      const Text('Historical statements',
-                                          style: TextStyle(
-                                              fontWeight: FontWeight.bold)),
-                                      if (history.isEmpty)
-                                        const Text(
-                                            'No historical statements available.')
-                                      else
-                                        ...history.map((year) => Text(
-                                            "FY ${year['fiscalYear']}: revenue ₹${year['revenue']} · net profit ₹${year['netProfit']} · EPS ₹${year['eps']}")),
-                                      const SizedBox(height: 12),
-                                      const Text('Relative valuation summary',
-                                          style: TextStyle(
-                                              fontWeight: FontWeight.bold)),
-                                      ...valuationMetrics.map((metric) => Text(
-                                          '${metric['multiple']}: ${metric['available'] == true ? metric['companyValue'] : metric['note']}')),
-                                      const SizedBox(height: 12),
-                                      Text(
-                                          'Research signal: ${signal?['model']?['signal'] ?? 'Unavailable'}${probability is num ? ' (${(probability * 100).toStringAsFixed(1)}% model probability)' : ''}'),
-                                      if (signal?['model']?['datasetType'] !=
-                                          null)
-                                        Text(
-                                            'Model dataset: ${signal?['model']?['datasetType']}'),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                              actions: [
-                                TextButton(
-                                    onPressed: () => Navigator.pop(context),
-                                    child: const Text('Close')),
-                                TextButton(
-                                    onPressed: () async {
-                                      try {
-                                        await state.toggleWatchlist(id);
-                                        if (context.mounted) {
-                                          Navigator.pop(context);
-                                        }
-                                      } catch (error) {
-                                        if (context.mounted) {
-                                          ScaffoldMessenger.of(context)
-                                              .showSnackBar(SnackBar(
-                                                  content:
-                                                      Text(error.toString())));
-                                        }
-                                      }
-                                    },
-                                    child: const Text('Watch'))
-                              ]));
-                } catch (error) {
-                  if (context.mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(content: Text(error.toString())));
-                  }
-                }
-              }))
-          .toList());
-}
-
-class WatchlistPage extends StatelessWidget {
-  const WatchlistPage({required this.state, super.key});
-  final EquiLensState state;
+class _HomeScreenState extends State<HomeScreen> {
   @override
   Widget build(BuildContext context) {
-    final ids = state.watchlist.map((item) => item['companyId']).toSet();
-    final items =
-        state.companies.where((company) => ids.contains(company['id']));
-    return ListView(
-        children: items
-            .map((company) => ListTile(
-                title: Text('${company['symbol']} · ${company['name']}'),
-                trailing: IconButton(
-                    icon: const Icon(Icons.star),
-                    onPressed: () =>
-                        state.toggleWatchlist(company['id'] as int))))
-            .toList());
-  }
-}
+    final state = context.watch<EquiLensState>();
 
-class PortfolioPage extends StatelessWidget {
-  const PortfolioPage({required this.state, super.key});
-  final EquiLensState state;
-  @override
-  Widget build(BuildContext context) {
-    final data = state.portfolio ?? {};
-    return ListView(padding: const EdgeInsets.all(16), children: [
-      Text('Market value  ₹${data['marketValue'] ?? 0}',
-          style: Theme.of(context).textTheme.titleLarge),
-      Text('Invested  ₹${data['investedValue'] ?? 0}'),
-      Text('Unrealized P&L  ₹${data['unrealizedPnl'] ?? 0}'),
-      const Divider(),
-      ...((data['positions'] as List? ?? []).map((position) => ListTile(
-            title: Text('${position['symbol']} · ${position['name']}'),
-            subtitle: Text(
-                '${position['quantity']} shares · avg ₹${position['averageCost']} · P&L ₹${position['unrealizedPnl']}'),
-          ))),
-      const Divider(),
-      const Text('Transactions', style: TextStyle(fontWeight: FontWeight.bold)),
-      ...state.transactions.map((item) {
-        final date =
-            DateTime.tryParse('${item['transactionDate'] ?? ''}')?.toLocal();
-        return ListTile(
-          title:
-              Text('${item['type']} ${item['quantity']} × ₹${item['price']}'),
-          subtitle: Text(
-              '${state.companyLabel(item['companyId'])} · ${date?.toString() ?? 'Date unavailable'}'),
-        );
-      }),
-    ]);
-  }
-}
-
-class TransactionDialog extends StatefulWidget {
-  const TransactionDialog({required this.state, super.key});
-  final EquiLensState state;
-  @override
-  State<TransactionDialog> createState() => _TransactionDialogState();
-}
-
-class _TransactionDialogState extends State<TransactionDialog> {
-  int? companyId;
-  String type = 'BUY';
-  final quantity = TextEditingController();
-  final price = TextEditingController();
-  String? error;
-  @override
-  void dispose() {
-    quantity.dispose();
-    price.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-        title: const Text('Add portfolio transaction'),
-        content: Column(mainAxisSize: MainAxisSize.min, children: [
-          DropdownButtonFormField<int>(
-              decoration: const InputDecoration(labelText: 'Company'),
-              initialValue: companyId,
-              items: widget.state.companies
-                  .map((company) => DropdownMenuItem(
-                      value: company['id'] as int,
-                      child: Text(company['symbol'] as String)))
-                  .toList(),
-              onChanged: (value) => setState(() => companyId = value)),
-          DropdownButtonFormField<String>(
-              decoration: const InputDecoration(labelText: 'Type'),
-              initialValue: type,
-              items: const [
-                DropdownMenuItem(value: 'BUY', child: Text('Buy')),
-                DropdownMenuItem(value: 'SELL', child: Text('Sell'))
-              ],
-              onChanged: (value) => setState(() => type = value ?? 'BUY')),
-          TextField(
-              controller: quantity,
-              keyboardType:
-                  const TextInputType.numberWithOptions(decimal: true),
-              decoration: const InputDecoration(labelText: 'Quantity')),
-          TextField(
-              controller: price,
-              keyboardType:
-                  const TextInputType.numberWithOptions(decimal: true),
-              decoration:
-                  const InputDecoration(labelText: 'Price per share (₹)')),
-          if (error != null)
-            Text(error!, style: const TextStyle(color: Colors.red)),
-        ]),
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text(
+          'EquiLens',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
         actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Cancel')),
-          FilledButton(
+          TextButton.icon(
+            onPressed: () => _showAccountDialog(context),
+            icon: Icon(
+              state.signedIn ? Icons.account_circle : Icons.login,
+            ),
+            label: Text(state.signedIn ? 'Account' : 'Sign in'),
+          ),
+          const SizedBox(width: 8),
+        ],
+      ),
+      body: RefreshIndicator(
+        onRefresh: state.loadPublicResearch,
+        child: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            Container(
+              padding: const EdgeInsets.all(22),
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.primaryContainer,
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(Icons.trending_up, size: 36),
+                  const SizedBox(height: 16),
+                  Text(
+                    'Equity research, without the barrier.',
+                    style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                          fontWeight: FontWeight.bold,
+                        ),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    'Explore companies and research. Sign in to access '
+                    'your personal account.',
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 20),
+            if (state.error != null)
+              Card(
+                color: Theme.of(context).colorScheme.errorContainer,
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Text(state.error!),
+                ),
+              ),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Companies',
+                    style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.bold,
+                        ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Refresh research',
+                  onPressed: state.loadPublicResearch,
+                  icon: const Icon(Icons.refresh),
+                ),
+              ],
+            ),
+            if (state.companies.isEmpty)
+              const Card(
+                child: Padding(
+                  padding: EdgeInsets.all(18),
+                  child: Text(
+                    'No company data loaded yet. Make sure the research '
+                    'service is running, then refresh.',
+                  ),
+                ),
+              )
+            else
+              ...state.companies.map((company) {
+                final symbol = (company['symbol'] ??
+                        company['ticker'] ??
+                        company['name'] ??
+                        'Company')
+                    .toString();
+
+                final name = (company['name'] ?? symbol).toString();
+
+                return Card(
+                  clipBehavior: Clip.antiAlias,
+                  child: ListTile(
+                    leading: CircleAvatar(
+                      child: Text(
+                        symbol.isNotEmpty
+                            ? symbol.substring(0, 1).toUpperCase()
+                            : 'C',
+                      ),
+                    ),
+                    title: Text(name),
+                    subtitle: Text(symbol),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => showDialog<void>(
+                      context: context,
+                      builder: (dialogContext) => AlertDialog(
+                        title: Text(name),
+                        content: SingleChildScrollView(
+                          child: SelectableText(
+                            const JsonEncoder.withIndent('  ').convert(company),
+                          ),
+                        ),
+                        actions: [
+                          TextButton(
+                            onPressed: () => Navigator.pop(dialogContext),
+                            child: const Text('Close'),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                );
+              }),
+            const SizedBox(height: 16),
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.bookmark_outline),
+                title: const Text('Watchlist'),
+                subtitle: Text(
+                  state.signedIn
+                      ? 'Your personal watchlist'
+                      : 'Sign in to access personal features',
+                ),
+                onTap: () => _showAccountDialog(context),
+              ),
+            ),
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.account_balance_wallet_outlined),
+                title: const Text('Portfolio'),
+                subtitle: Text(
+                  state.signedIn
+                      ? 'Your portfolio and transactions'
+                      : 'Sign in to access your portfolio',
+                ),
+                onTap: () => _showAccountDialog(context),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showAccountDialog(BuildContext context) async {
+    final state = context.read<EquiLensState>();
+
+    if (state.signedIn) {
+      await showDialog<void>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Your account'),
+          content: Text('Signed in as ${state.email ?? 'your account'}'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: const Text('Close'),
+            ),
+            FilledButton.tonal(
               onPressed: () async {
-                try {
-                  if (companyId == null) {
-                    throw const HttpException('Select a company');
-                  }
-                  await widget.state.createTransaction(
-                      companyId: companyId!,
-                      type: type,
-                      quantity: double.parse(quantity.text),
-                      price: double.parse(price.text));
-                  if (context.mounted) Navigator.pop(context);
-                } catch (exception) {
-                  setState(() => error = exception.toString());
+                await state.signOut();
+                if (dialogContext.mounted) {
+                  Navigator.pop(dialogContext);
                 }
               },
-              child: const Text('Save'))
-        ],
+              child: const Text('Sign out'),
+            ),
+          ],
+        ),
       );
+      return;
+    }
+
+    await showDialog<void>(
+      context: context,
+      builder: (_) => const AuthDialog(),
+    );
+  }
+}
+
+// -----------------------------------------------------------------------------
+// LOGIN AND REGISTRATION DIALOG
+// -----------------------------------------------------------------------------
+
+class AuthDialog extends StatefulWidget {
+  const AuthDialog({super.key});
+
+  @override
+  State<AuthDialog> createState() => _AuthDialogState();
+}
+
+class _AuthDialogState extends State<AuthDialog> {
+  final _formKey = GlobalKey<FormState>();
+  final _emailController = TextEditingController();
+  final _passwordController = TextEditingController();
+
+  bool _isRegistering = false;
+  bool _showPassword = false;
+  bool _submitting = false;
+  String? _localError;
+
+  @override
+  void dispose() {
+    _emailController.dispose();
+    _passwordController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (!_formKey.currentState!.validate()) return;
+    if (_submitting) return;
+
+    setState(() {
+      _submitting = true;
+      _localError = null;
+    });
+
+    final state = context.read<EquiLensState>();
+
+    try {
+      if (_isRegistering) {
+        await state.register(
+          _emailController.text,
+          _passwordController.text,
+        );
+      } else {
+        await state.login(
+          _emailController.text,
+          _passwordController.text,
+        );
+      }
+
+      if (!mounted) return;
+
+      Navigator.of(context).pop();
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            _isRegistering ? 'Account created successfully.' : 'Welcome back!',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+
+      setState(() {
+        _localError = e is ApiException
+            ? e.message
+            : e.toString().replaceFirst('Exception: ', '');
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _submitting = false);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+
+    return AlertDialog(
+      title: Text(_isRegistering ? 'Create your account' : 'Welcome back'),
+      content: SingleChildScrollView(
+        child: SizedBox(
+          width: 420,
+          child: Form(
+            key: _formKey,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.show_chart, size: 48),
+                const SizedBox(height: 12),
+                Text(
+                  _isRegistering
+                      ? 'Create an EquiLens account to get started.'
+                      : 'Sign in to access your personal features.',
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 20),
+                TextFormField(
+                  controller: _emailController,
+                  keyboardType: TextInputType.emailAddress,
+                  textInputAction: TextInputAction.next,
+                  autofillHints: const [AutofillHints.email],
+                  decoration: const InputDecoration(
+                    labelText: 'Email',
+                    prefixIcon: Icon(Icons.email_outlined),
+                  ),
+                  validator: (value) {
+                    final email = value?.trim() ?? '';
+                    if (email.isEmpty) return 'Enter your email.';
+                    if (!RegExp(r'^[^@\s]+@[^@\s]+\.[^@\s]+$')
+                        .hasMatch(email)) {
+                      return 'Enter a valid email address.';
+                    }
+                    return null;
+                  },
+                ),
+                const SizedBox(height: 14),
+                TextFormField(
+                  controller: _passwordController,
+                  obscureText: !_showPassword,
+                  textInputAction: TextInputAction.done,
+                  autofillHints: [
+                    _isRegistering
+                        ? AutofillHints.newPassword
+                        : AutofillHints.password,
+                  ],
+                  onFieldSubmitted: (_) => _submit(),
+                  decoration: InputDecoration(
+                    labelText: 'Password',
+                    prefixIcon: const Icon(Icons.lock_outline),
+                    suffixIcon: IconButton(
+                      onPressed: () {
+                        setState(() => _showPassword = !_showPassword);
+                      },
+                      icon: Icon(
+                        _showPassword ? Icons.visibility_off : Icons.visibility,
+                      ),
+                    ),
+                  ),
+                  validator: (value) {
+                    final password = value ?? '';
+                    if (password.isEmpty) return 'Enter your password.';
+                    if (_isRegistering && password.length < 8) {
+                      return 'Use at least 8 characters.';
+                    }
+                    return null;
+                  },
+                ),
+                if (_localError != null) ...[
+                  const SizedBox(height: 14),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.errorContainer,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      _localError!,
+                      style: TextStyle(
+                        color: theme.colorScheme.onErrorContainer,
+                      ),
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 12),
+                TextButton(
+                  onPressed: _submitting
+                      ? null
+                      : () {
+                          setState(() {
+                            _isRegistering = !_isRegistering;
+                            _localError = null;
+                          });
+                        },
+                  child: Text(
+                    _isRegistering
+                        ? 'Already have an account? Sign in'
+                        : 'New to EquiLens? Create an account',
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _submitting ? null : () => Navigator.pop(context),
+          child: const Text('Continue as guest'),
+        ),
+        FilledButton(
+          onPressed: _submitting ? null : _submit,
+          child: _submitting
+              ? const SizedBox(
+                  height: 18,
+                  width: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Text(_isRegistering ? 'Register' : 'Sign in'),
+        ),
+      ],
+    );
+  }
 }

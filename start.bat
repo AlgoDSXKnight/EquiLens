@@ -95,6 +95,12 @@ if "%JWT_SECRET%"=="" (
     exit /b 1
 )
 
+if "%JWT_EXPIRATION_MS%"=="" (
+    echo [ERROR] JWT_EXPIRATION_MS is missing from .env
+    pause
+    exit /b 1
+)
+
 echo [OK] Environment loaded.
 echo.
 
@@ -126,11 +132,7 @@ REM ============================================================
 
 echo [2/4] Starting ML Service :8000...
 
-start "EquiLens - ML :8000" powershell.exe ^
--NoExit ^
--ExecutionPolicy Bypass ^
--Command ^
-"$ErrorActionPreference='Stop'; Set-Location -LiteralPath '%ML_DIR%'; & '.\.venv313\Scripts\python.exe' -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
+start "EquiLens - ML :8000" powershell.exe -NoExit -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; Set-Location -LiteralPath '%ML_DIR%'; Write-Host 'Activating ML virtual environment...'; & '.\.venv313\Scripts\Activate.ps1'; Write-Host 'Starting Uvicorn on port 8000...'; python -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
 
 REM ============================================================
 REM 3. Research + Portfolio Services
